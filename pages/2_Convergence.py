@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import time
@@ -45,6 +46,24 @@ speed   = st.sidebar.select_slider(
 
 SLEEP_MAP = {"slow": 0.05, "medium": 0.02, "fast": 0.005}
 frame_sleep = SLEEP_MAP[speed]
+
+# ---------------------------------------------------------------------------
+# Sidebar: schedule analysis (computed live from slider values)
+# ---------------------------------------------------------------------------
+_i_star = math.ceil(math.log(0.001 / t_init) / math.log(alpha))
+_total_proposals = _i_star * ipt
+
+with st.sidebar.expander("Schedule analysis", expanded=True):
+    st.metric("Temperature levels (i*)", _i_star)
+    st.metric("Total proposals", f"{_total_proposals:,}")
+    st.metric("Acceptance prob at T_init (dC=0.1)", f"{math.exp(-0.1 / t_init):.3f}")
+    st.metric("Acceptance prob at T_min (dC=0.1)", f"{math.exp(-0.1 / 0.001):.2e}")
+    st.caption(
+        "P(accept worse move) = exp(-dC / T). "
+        "At high T this is near 1; at T_min it is effectively 0."
+    )
+
+st.sidebar.markdown("---")
 
 # ---------------------------------------------------------------------------
 # Helper: build the base figure layout
@@ -126,6 +145,84 @@ def _final_chart(trace_curr, trace_best, iters):
 
 
 # ---------------------------------------------------------------------------
+# Helper: temperature schedule and acceptance probability charts
+# ---------------------------------------------------------------------------
+def _temp_schedule_charts(t_init_val, alpha_val, i_star):
+    col_left, col_right = st.columns([1, 1])
+
+    # LEFT: cooling schedule T(i)
+    with col_left:
+        levels = np.arange(i_star + 1)
+        temps  = t_init_val * (alpha_val ** levels)
+
+        fig_left = go.Figure()
+        fig_left.add_trace(go.Scatter(
+            x=levels, y=temps,
+            mode="lines",
+            name="T(i)",
+            line=dict(color="#1f77b4", width=2),
+        ))
+        fig_left.add_hline(
+            y=0.001,
+            line_dash="dash",
+            line_color="grey",
+            annotation_text="T_min = 0.001",
+            annotation_position="bottom right",
+            annotation_font_size=10,
+        )
+        fig_left.update_layout(
+            title="Geometric cooling: T(i) = T_init * alpha^i",
+            xaxis_title="Temperature level",
+            yaxis_title="Temperature T",
+            template="plotly_white",
+            height=380,
+            margin=dict(l=50, r=20, t=50, b=50),
+            showlegend=False,
+        )
+        fig_left.update_yaxes(type="log")
+        st.plotly_chart(fig_left, use_container_width=True)
+
+    # RIGHT: Metropolis acceptance probability vs temperature
+    with col_right:
+        t_range = np.linspace(max(t_init_val, 0.01), 0.01, 100)
+        dc_values  = [0.01, 0.05, 0.1]
+        dc_colors  = ["#2ca02c", "#ff7f0e", "#d62728"]
+        dc_labels  = ["dC=0.01", "dC=0.05", "dC=0.1"]
+
+        fig_right = go.Figure()
+        for dc, color, label in zip(dc_values, dc_colors, dc_labels):
+            probs = np.exp(-dc / t_range)
+            fig_right.add_trace(go.Scatter(
+                x=t_range, y=probs,
+                mode="lines",
+                name=label,
+                line=dict(color=color, width=2),
+            ))
+
+        fig_right.update_layout(
+            title="P(accept) = exp(-dC / T)",
+            xaxis_title="Temperature T",
+            yaxis_title="Acceptance probability",
+            template="plotly_white",
+            height=380,
+            margin=dict(l=50, r=20, t=50, b=50),
+            legend=dict(orientation="h", y=-0.18),
+            annotations=[dict(
+                x=0.5, y=-0.28,
+                xref="paper", yref="paper",
+                text=(
+                    "Higher T: algorithm accepts worse moves freely (exploration). "
+                    "Lower T: only near-zero dC accepted (exploitation)."
+                ),
+                showarrow=False,
+                font=dict(size=11, color="#555"),
+                align="center",
+            )],
+        )
+        st.plotly_chart(fig_right, use_container_width=True)
+
+
+# ---------------------------------------------------------------------------
 # Session state initialisation
 # ---------------------------------------------------------------------------
 for _k, _v in [("animating", False), ("current_frame", 0)]:
@@ -133,7 +230,7 @@ for _k, _v in [("animating", False), ("current_frame", 0)]:
         st.session_state[_k] = _v
 
 # ---------------------------------------------------------------------------
-# Button row — Run SA always visible; Stop/Reset only active while animating
+# Button row -- Run SA always visible; Stop/Reset only active while animating
 # ---------------------------------------------------------------------------
 btn_col1, btn_col2, _ = st.columns([1, 1, 5])
 
@@ -156,7 +253,7 @@ if stop_btn:
     st.rerun()
 
 # ---------------------------------------------------------------------------
-# Handle a new Run SA press — compute trace then kick off animation
+# Handle a new Run SA press -- compute trace then kick off animation
 # ---------------------------------------------------------------------------
 if run_btn:
     st.session_state["animating"] = False   # stop any previous run first
@@ -178,7 +275,7 @@ if run_btn:
         )
     else:
         sa_params = SAParams(T_init=float(t_init), T_min=0.001, alpha=alpha, ipt=ipt)
-        with st.spinner("Running SA — this takes a couple of seconds..."):
+        with st.spinner("Running SA -- this takes a couple of seconds..."):
             sessions = generate(DEFAULT_WORKLOAD, seed=w_seed)
             out = run_sa(sessions, DEFAULT_WORKLOAD, sa=sa_params, seed=42, record_trace=True)
         tc          = out.trace_curr.astype(float)
@@ -202,7 +299,7 @@ if run_btn:
     st.rerun()
 
 # ---------------------------------------------------------------------------
-# Animation tick — one frame per Streamlit rerun
+# Animation tick -- one frame per Streamlit rerun
 # ---------------------------------------------------------------------------
 if st.session_state["animating"] and "trace_curr" in st.session_state:
     tc          = st.session_state["trace_curr"]
@@ -249,7 +346,7 @@ if st.session_state["animating"] and "trace_curr" in st.session_state:
         st.rerun()
 
 # ---------------------------------------------------------------------------
-# Finished state — show full annotated chart and metrics
+# Finished state -- show full annotated chart and metrics
 # ---------------------------------------------------------------------------
 elif "trace_curr" in st.session_state and not st.session_state["animating"]:
     tc          = st.session_state["trace_curr"]
@@ -298,3 +395,10 @@ elif "trace_curr" in st.session_state and not st.session_state["animating"]:
 # ---------------------------------------------------------------------------
 else:
     st.info("Set the parameters in the sidebar and click **Run SA** to start.")
+
+# ---------------------------------------------------------------------------
+# Temperature schedule and acceptance probability (always shown, sidebar-driven)
+# ---------------------------------------------------------------------------
+st.markdown("---")
+st.subheader("Temperature schedule and acceptance probability")
+_temp_schedule_charts(t_init, alpha, _i_star)

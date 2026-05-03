@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 
@@ -18,6 +19,51 @@ st.caption(
     "Exp 4 sweeps the SA hyperparameter grid (alpha x T_init). "
     "Exp 5 sweeps the cost weights (w1, w2) to trace the L_max vs variance trade-off."
 )
+
+# ---------------------------------------------------------------------------
+# Theoretical complexity expander
+# ---------------------------------------------------------------------------
+with st.expander("Why these parameters matter: theoretical analysis", expanded=False):
+    st.markdown(
+        """
+The cooling schedule produces **i\\* = ceil(log(T\\_min / T\\_init) / log(alpha))** temperature levels.
+
+**Total proposals = i\\* x ipt.** Each proposal costs O(m x p) for the cost recompute,
+where m is the number of modules and p is the number of processors.
+
+So **total SA work = O(i\\* x ipt x m x p).** The grid below shows how i\\* and total
+proposals vary across the hyperparameter space.
+        """
+    )
+
+    # Build the complexity table
+    T_MIN = 0.001
+    IPT = 100
+    rows = []
+    for alpha in [0.90, 0.95, 0.99]:
+        for t_init in [50, 100, 500]:
+            i_star = math.ceil(math.log(T_MIN / t_init) / math.log(alpha))
+            total = i_star * IPT
+            total_M = round(total / 1e6, 3)
+            rows.append({
+                "alpha": alpha,
+                "T_init": t_init,
+                "i*": int(i_star),
+                "Total proposals": total,
+                "Total proposals (M)": total_M,
+            })
+
+    complexity_df = (
+        pd.DataFrame(rows)
+        .sort_values(["alpha", "T_init"])
+        .reset_index(drop=True)
+    )
+    st.dataframe(complexity_df, use_container_width=True, hide_index=True)
+
+    st.caption(
+        "Higher alpha and higher T_init both increase i*, which increases total work "
+        "but gives the algorithm more chances to escape local optima."
+    )
 
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 
@@ -131,6 +177,82 @@ with tab_sens:
         display_df[col] = display_df[col].round(4)
     st.dataframe(display_df, use_container_width=True, hide_index=True)
 
+    # -----------------------------------------------------------------------
+    # Iteration count per cell
+    # -----------------------------------------------------------------------
+    st.markdown("#### Iteration count per cell")
+
+    _T_MIN = 0.001
+    _IPT   = 100
+
+    icount_df = grouped.copy()
+    icount_df["i*"] = icount_df.apply(
+        lambda r: math.ceil(math.log(_T_MIN / r["T_init"]) / math.log(r["alpha"])),
+        axis=1,
+    ).astype(int)
+    icount_df["Total proposals"] = icount_df["i*"] * _IPT
+
+    icount_display = icount_df[["alpha", "T_init", "i*", "Total proposals", "cost"]].copy()
+    icount_display = icount_display.rename(columns={"cost": "Mean cost"})
+    icount_display["Mean cost"] = icount_display["Mean cost"].round(4)
+    icount_display = icount_display.sort_values(["alpha", "T_init"]).reset_index(drop=True)
+    st.dataframe(icount_display, use_container_width=True, hide_index=True)
+
+    # Scatter: total proposals vs mean cost, coloured by alpha
+    fig_tradeoff = go.Figure()
+
+    alpha_palette = {
+        a: c for a, c in zip(
+            sorted(icount_df["alpha"].unique()),
+            ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd"],
+        )
+    }
+
+    for alpha_val, grp in icount_df.groupby("alpha"):
+        color = alpha_palette.get(alpha_val, "#333333")
+        x_vals = grp["Total proposals"].tolist()
+        y_vals = grp["cost"].tolist()
+
+        fig_tradeoff.add_trace(go.Scatter(
+            x=x_vals,
+            y=y_vals,
+            mode="markers",
+            marker=dict(color=color, size=10, line=dict(width=1, color="white")),
+            name=f"alpha={alpha_val}",
+            hovertemplate=(
+                f"alpha={alpha_val}<br>"
+                "Total proposals=%{x}<br>"
+                "Mean cost=%{y:.4f}<extra></extra>"
+            ),
+        ))
+
+        # Trendline via polyfit if at least 2 points
+        if len(x_vals) >= 2:
+            x_arr = np.array(x_vals, dtype=float)
+            y_arr = np.array(y_vals, dtype=float)
+            coeffs = np.polyfit(x_arr, y_arr, 1)
+            x_line = np.linspace(x_arr.min(), x_arr.max(), 60)
+            y_line = np.polyval(coeffs, x_line)
+            fig_tradeoff.add_trace(go.Scatter(
+                x=x_line.tolist(),
+                y=y_line.tolist(),
+                mode="lines",
+                line=dict(color=color, width=1.5, dash="dash"),
+                showlegend=False,
+                hoverinfo="skip",
+            ))
+
+    fig_tradeoff.update_layout(
+        title="Cost vs total proposals: quality-compute trade-off",
+        xaxis_title="Total proposals (i* x ipt)",
+        yaxis_title="Mean cost",
+        template="plotly_white",
+        height=420,
+        margin=dict(l=60, r=20, t=60, b=60),
+        legend=dict(orientation="v", x=1.01, y=1.0),
+    )
+    st.plotly_chart(fig_tradeoff, use_container_width=True)
+
 
 # ===========================================================================
 # TAB 2: Pareto front
@@ -233,6 +355,16 @@ with tab_pareto:
     )
 
     st.plotly_chart(fig_pareto, use_container_width=True)
+
+    st.markdown("#### What the Pareto front means algorithmically")
+    st.markdown(
+        "Each point on the front is a different weighting of the two cost terms: "
+        "w1 on L\\_max and w2 = 1 - w1 on sigma^2. "
+        "SA optimises whichever weighted sum you give it. "
+        "No single point dominates all others on both objectives simultaneously "
+        "-- that is the definition of a Pareto-optimal set. "
+        "Moving along the curve trades peak load reduction for variance reduction."
+    )
 
     st.markdown("#### Pareto data table")
     pt_display = pareto_agg.copy()

@@ -9,6 +9,7 @@ are shown as a grouped bar chart, a summary table, and improvement metrics.
 import sys
 import os
 import time
+import math
 
 # Resolve imports from the benchmark/ directory regardless of how Streamlit
 # was launched.
@@ -18,9 +19,10 @@ if _BENCHMARK not in sys.path:
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
-from config import Workload, SAParams
+from config import Workload, SAParams, DEFAULT_SA
 from generator import generate
 from baselines import round_robin, least_loaded_first
 from sa import run as run_sa
@@ -38,6 +40,22 @@ st.caption(
     "Configure the workload and SA parameters in the sidebar, then click "
     "Run comparison to execute all three algorithms and see the results."
 )
+
+# ---- algorithm complexity reference ----------------------------------------
+with st.expander("Algorithm complexity reference", expanded=False):
+    st.markdown(
+        """
+| Algorithm | Time Complexity | Space Complexity | Feasibility guarantee |
+|-----------|----------------|------------------|-----------------------|
+| Round-Robin | O(n) | O(m·p) | No |
+| LLF | O(n·m·(2δ+1)) | O(m·p) | Partial (fallback path) |
+| SA | O(i\* · ipt · (m·p + n)) | O(m·p + n) | Yes (warm-start + Metropolis) |
+
+where i\* = ceil(log(T\_min / T\_init) / log(alpha))
+
+**Note:** SA's dominant cost is the load-matrix cost recompute O(m·p) done once per proposal across i\* · ipt total proposals.
+        """
+    )
 
 # ---- sidebar controls ------------------------------------------------------
 st.sidebar.header("Workload parameters")
@@ -142,11 +160,16 @@ if run_btn:
              iters=sa_out.iterations, acc=sa_out.accepted),
     ]
 
-    st.session_state["cmp_rows"]    = rows
-    st.session_state["cmp_n"]       = n
-    st.session_state["cmp_seed"]    = seed
-    st.session_state["cmp_scale"]   = scale
+    st.session_state["cmp_rows"]     = rows
+    st.session_state["cmp_n"]        = n
+    st.session_state["cmp_seed"]     = seed
+    st.session_state["cmp_scale"]    = scale
     st.session_state["cmp_capacity"] = capacity
+    st.session_state["cmp_m"]        = m
+    st.session_state["cmp_p"]        = p
+    st.session_state["cmp_delta"]    = delta
+    st.session_state["cmp_alpha"]    = alpha
+    st.session_state["cmp_t_init"]   = t_init
 
 # ---- display cached results ------------------------------------------------
 if "cmp_rows" not in st.session_state:
@@ -156,6 +179,11 @@ if "cmp_rows" not in st.session_state:
 rows     = st.session_state["cmp_rows"]
 n        = st.session_state["cmp_n"]
 seed_val = st.session_state["cmp_seed"]
+_m       = st.session_state.get("cmp_m", 10)
+_p       = st.session_state.get("cmp_p", 20)
+_delta   = st.session_state.get("cmp_delta", delta)
+_alpha   = st.session_state.get("cmp_alpha", alpha)
+_t_init  = st.session_state.get("cmp_t_init", t_init)
 
 df = pd.DataFrame(rows)
 
@@ -269,3 +297,74 @@ with st.expander("SA iteration details"):
         f"Accepted moves: **{sa_d['Accepted']}** | "
         f"Acceptance rate: **{100.0 * sa_d['Accepted'] / max(1, sa_d['Iterations']):.1f}%**"
     )
+
+# ---- complexity vs measured runtime ----------------------------------------
+st.subheader("Complexity vs measured runtime")
+
+# Theoretical operation counts
+_ipt    = DEFAULT_SA.ipt
+_t_min  = 0.001
+_i_star = math.ceil(math.log(_t_min / _t_init) / math.log(_alpha))
+
+rr_ops  = n
+llf_ops = n * _m * (2 * _delta + 1)
+sa_ops  = _i_star * _ipt * (_m * _p)
+
+algo_labels = ["Round-Robin", "LLF", "SA"]
+ops_values  = [rr_ops, llf_ops, sa_ops]
+rt_values   = [
+    next(r["Runtime (s)"] for r in rows if r["Algorithm"] == "Round-Robin"),
+    next(r["Runtime (s)"] for r in rows if r["Algorithm"] == "LLF"),
+    next(r["Runtime (s)"] for r in rows if r["Algorithm"] == "SA"),
+]
+bar_colors = ["#9aa0a6", "#1f77b4", "#d62728"]
+
+col_ops, col_rt = st.columns(2)
+
+with col_ops:
+    fig_ops = go.Figure(
+        go.Bar(
+            x=algo_labels,
+            y=ops_values,
+            marker_color=bar_colors,
+            marker_line_width=0,
+        )
+    )
+    fig_ops.update_layout(
+        title="Theoretical operation count",
+        yaxis_type="log",
+        yaxis_title="Operations (log scale)",
+        xaxis_title="Algorithm",
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font_size=13,
+        yaxis=dict(gridcolor="#e8e8e8"),
+    )
+    st.plotly_chart(fig_ops, use_container_width=True)
+
+with col_rt:
+    fig_rt = go.Figure(
+        go.Bar(
+            x=algo_labels,
+            y=rt_values,
+            marker_color=bar_colors,
+            marker_line_width=0,
+        )
+    )
+    fig_rt.update_layout(
+        title="Measured wall-clock runtime",
+        yaxis_type="log",
+        yaxis_title="Runtime in seconds (log scale)",
+        xaxis_title="Algorithm",
+        plot_bgcolor="white",
+        paper_bgcolor="white",
+        font_size=13,
+        yaxis=dict(gridcolor="#e8e8e8"),
+    )
+    st.plotly_chart(fig_rt, use_container_width=True)
+
+st.caption(
+    "Both axes are log scale. SA's high op count is offset by the constant "
+    "factor: each SA proposal is a single-cell load update (O(1)), while LLF "
+    "scans 2δ+1 cells per session."
+)
